@@ -14,12 +14,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_VISIBLE_ROWS: usize = 500;
+const MAX_GLOBAL_RESULTS: usize = 300;
+const SKIP_DIRS: [&str; 13] = [
+    ".git", "node_modules", "target", ".dart_tool", ".next",
+    ".cache", "snap", ".cargo", ".rustup", ".gradle",
+    "proc", "sys", "dev",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
@@ -1767,6 +1773,309 @@ fn build_report_tab(cfg: &AppConfig) -> GtkBox {
     root
 }
 
+fn search_recursive(
+    dir: &Path,
+    query: &str,
+    cancel: &AtomicBool,
+    out: &mut Vec<(String, String, String, String)>,
+) {
+    if cancel.load(Ordering::Relaxed) || out.len() >= MAX_GLOBAL_RESULTS {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        if cancel.load(Ordering::Relaxed) || out.len() >= MAX_GLOBAL_RESULTS {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy().to_string();
+        let path = entry.path();
+        if ft.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if name.to_lowercase().contains(query) {
+                out.push((
+                    name.clone(),
+                    "DIR".to_string(),
+                    "-".to_string(),
+                    path.to_string_lossy().to_string(),
+                ));
+            }
+            search_recursive(&path, query, cancel, out);
+        } else if ft.is_file() && name.to_lowercase().contains(query) {
+            let ext = file_ext_lower(&name);
+            let kind = if ext.is_empty() { "-".to_string() } else { ext };
+            let size = entry.metadata().map(|m| format_bytes(m.len())).unwrap_or_else(|_| "?".into());
+            out.push((name, kind, size, path.to_string_lossy().to_string()));
+        }
+    }
+}
+
+fn build_global_search_tab(parent_win: &ApplicationWindow, cfg: &AppConfig) -> GtkBox {
+    let lang = cfg.language;
+    let root = GtkBox::new(Orientation::Vertical, 12);
+    root.set_margin_top(16);
+    root.set_margin_bottom(14);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let info = Label::new(Some(lang.tr(
+        "Butun kompyuter bo'ylab fayl va papkalarni tez qidirish (node_modules, .git, target, .cache chetlab o'tiladi).",
+        "Fast global search for files and folders (skips node_modules, .git, target, .cache).",
+    )));
+    info.set_halign(gtk::Align::Start);
+    info.style_context().add_class("muted-text");
+    info.set_line_wrap(true);
+    root.pack_start(&info, false, false, 0);
+
+    let search_row = GtkBox::new(Orientation::Horizontal, 8);
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some(lang.tr(
+        "Qidirilayotgan fayl yoki papka nomi…",
+        "File or folder name to search…",
+    )));
+    entry.set_hexpand(true);
+
+    let scope = ComboBoxText::new();
+    scope.append(Some("all"), lang.tr("Hammasi (~ + workspace)", "All (~ + workspace)"));
+    scope.append(Some("downloads"), lang.tr("Faqat Downloads", "Downloads only"));
+    scope.append(Some("projects"), lang.tr("Faqat Projects", "Projects only"));
+    scope.set_active(Some(0));
+
+    let btn_search = make_button(lang.tr("Qidirish", "Search"), "btn-accent");
+    let btn_cancel = make_button(lang.tr("Bekor qilish", "Cancel"), "btn-flat");
+    btn_cancel.set_sensitive(false);
+
+    search_row.pack_start(&entry, true, true, 0);
+    search_row.pack_start(&scope, false, false, 0);
+    search_row.pack_start(&btn_search, false, false, 0);
+    search_row.pack_start(&btn_cancel, false, false, 0);
+    root.pack_start(&search_row, false, false, 0);
+
+    let store = ListStore::new(&[
+        String::static_type(),
+        String::static_type(),
+        String::static_type(),
+        String::static_type(),
+    ]);
+    let tree = TreeView::with_model(&store);
+    tree.set_headers_visible(true);
+    tree.style_context().add_class("file-list");
+
+    for (col_idx, title, min_w, expand) in [
+        (0, lang.tr("Nomi", "Name"), 200, true),
+        (1, lang.tr("Turi", "Type"), 70, false),
+        (2, lang.tr("Hajmi", "Size"), 84, false),
+        (3, lang.tr("Manzil", "Path"), 260, true),
+    ] {
+        let col = TreeViewColumn::new();
+        col.set_title(title);
+        col.set_min_width(min_w);
+        col.set_expand(expand);
+        col.set_resizable(true);
+        let r = CellRendererText::new();
+        TreeViewColumnExt::pack_start(&col, &r, expand);
+        TreeViewColumnExt::add_attribute(&col, &r, "text", col_idx);
+        tree.append_column(&col);
+    }
+
+    let sc = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    sc.set_policy(PolicyType::Automatic, PolicyType::Automatic);
+    sc.set_vexpand(true);
+    sc.style_context().add_class("code-frame");
+    sc.add(&tree);
+    root.pack_start(&sc, true, true, 0);
+
+    let action_row = GtkBox::new(Orientation::Horizontal, 8);
+    let btn_open = make_button(lang.tr("Ochish", "Open"), "btn-accent");
+    let btn_reveal = make_button(lang.tr("Joyini ochish", "Open folder"), "btn-flat");
+    let btn_copy = make_button(lang.tr("Yo'lni nusxalash", "Copy path"), "btn-flat");
+    let (sp_row, sp, busy_lbl) = make_spinner_row();
+    let status_lbl = Label::new(Some(""));
+    status_lbl.set_halign(gtk::Align::End);
+    status_lbl.set_hexpand(true);
+    status_lbl.style_context().add_class("muted-text");
+
+    action_row.pack_start(&btn_open, false, false, 0);
+    action_row.pack_start(&btn_reveal, false, false, 0);
+    action_row.pack_start(&btn_copy, false, false, 0);
+    action_row.pack_start(&sp_row, false, false, 6);
+    action_row.pack_start(&status_lbl, true, true, 0);
+    root.pack_start(&action_row, false, false, 0);
+
+    let active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+    let search_gen = Arc::new(AtomicU64::new(0));
+
+    let dl_cfg = cfg.downloads_dir.clone();
+    let pr_cfg = cfg.projects_dir.clone();
+    let ws_cfg = cfg.workspace_dir.clone();
+
+    let run_search: Rc<dyn Fn()> = {
+        let (e_c, sc_c, st_c, sl_c, sp_c, bl_c, bc_c, ac_c, sg_c) = (
+            entry.clone(), scope.clone(), store.clone(), status_lbl.clone(),
+            sp.clone(), busy_lbl.clone(), btn_cancel.clone(), active_cancel.clone(),
+            search_gen.clone(),
+        );
+        Rc::new(move || {
+            let q = e_c.text().trim().to_lowercase();
+            if q.is_empty() {
+                sl_c.set_text(lang.tr("Qidirish uchun nom yozing", "Enter a search term"));
+                return;
+            }
+            if let Some(prev) = ac_c.borrow_mut().take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            let gen = sg_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let cancel = Arc::new(AtomicBool::new(false));
+            *ac_c.borrow_mut() = Some(cancel.clone());
+
+            let scope_id = sc_c.active_id().map(|s| s.to_string()).unwrap_or_else(|| "all".into());
+            let mut roots = Vec::new();
+            match scope_id.as_str() {
+                "downloads" => roots.push(dl_cfg.clone()),
+                "projects" => roots.push(pr_cfg.clone()),
+                _ => {
+                    roots.push(home_dir());
+                    if ws_cfg != home_dir() && ws_cfg.exists() {
+                        roots.push(ws_cfg.clone());
+                    }
+                }
+            }
+
+            st_c.clear();
+            sp_c.start();
+            sp_c.set_visible(true);
+            bl_c.set_text(lang.tr("Qidirilmoqda…", "Searching…"));
+            bl_c.set_visible(true);
+            bc_c.set_sensitive(true);
+            sl_c.set_text("");
+
+            let (tx, rx) = mpsc::channel::<Vec<(String, String, String, String)>>();
+            let cancel_bg = cancel.clone();
+            thread::spawn(move || {
+                let mut results = Vec::new();
+                for r in roots {
+                    if cancel_bg.load(Ordering::Relaxed) || results.len() >= MAX_GLOBAL_RESULTS {
+                        break;
+                    }
+                    search_recursive(&r, &q, &cancel_bg, &mut results);
+                }
+                let _ = tx.send(results);
+            });
+
+            let (st_u, sl_u, sp_u, bl_u, bc_u, sg_u) = (
+                st_c.clone(), sl_c.clone(), sp_c.clone(), bl_c.clone(), bc_c.clone(), sg_c.clone(),
+            );
+            glib::timeout_add_local(Duration::from_millis(24), move || {
+                if sg_u.load(Ordering::SeqCst) != gen {
+                    return glib::ControlFlow::Break;
+                }
+                match rx.try_recv() {
+                    Ok(rows) => {
+                        let n = rows.len();
+                        for (name, kind, size, path) in &rows {
+                            st_u.insert_with_values(None, &[(0, name), (1, kind), (2, size), (3, path)]);
+                        }
+                        let cap_note = if n >= MAX_GLOBAL_RESULTS {
+                            lang.tr(" (limit)", " (capped)")
+                        } else {
+                            ""
+                        };
+                        sl_u.set_text(&format!(
+                            "{}: {}{}",
+                            lang.tr("Topildi", "Found"),
+                            n,
+                            cap_note
+                        ));
+                        sp_u.stop();
+                        sp_u.set_visible(false);
+                        bl_u.set_visible(false);
+                        bc_u.set_sensitive(false);
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        sp_u.stop();
+                        sp_u.set_visible(false);
+                        bl_u.set_visible(false);
+                        bc_u.set_sensitive(false);
+                        glib::ControlFlow::Break
+                    }
+                }
+            });
+        })
+    };
+
+    let rs1 = run_search.clone();
+    btn_search.connect_clicked(move |_| rs1());
+    let rs2 = run_search;
+    entry.connect_activate(move |_| rs2());
+
+    let (ac_x, sp_x, bl_x, sl_x) = (active_cancel, sp, busy_lbl, status_lbl);
+    btn_cancel.connect_clicked(move |b| {
+        if let Some(flag) = ac_x.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        sp_x.stop();
+        sp_x.set_visible(false);
+        bl_x.set_visible(false);
+        b.set_sensitive(false);
+        sl_x.set_text(lang.tr("Bekor qilindi", "Cancelled"));
+    });
+
+    let selected_path = {
+        let (tr_s, st_s) = (tree.clone(), store.clone());
+        move || -> Option<String> {
+            let (_, iter) = tr_s.selection().selected()?;
+            st_s.value(&iter, 3).get::<String>().ok()
+        }
+    };
+
+    let st_dc = store;
+    tree.connect_row_activated(move |_, path, _| {
+        if let Some(iter) = st_dc.iter(path) {
+            if let Ok(full_path) = st_dc.value(&iter, 3).get::<String>() {
+                let _ = Command::new("xdg-open").arg(full_path).spawn();
+            }
+        }
+    });
+
+    let sp_o = selected_path.clone();
+    btn_open.connect_clicked(move |_| {
+        if let Some(p) = sp_o() {
+            let _ = Command::new("xdg-open").arg(p).spawn();
+        }
+    });
+
+    let sp_r = selected_path.clone();
+    btn_reveal.connect_clicked(move |_| {
+        if let Some(p) = sp_r() {
+            let pp = PathBuf::from(&p);
+            let target = if pp.is_dir() { pp } else { pp.parent().map(Path::to_path_buf).unwrap_or(pp) };
+            let _ = Command::new("xdg-open").arg(target).spawn();
+        }
+    });
+
+    let pw_cp = parent_win.clone();
+    btn_copy.connect_clicked(move |_| {
+        if let Some(p) = selected_path() {
+            gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&p);
+            show_info_message(&pw_cp, lang.tr("Yo'l nusxalandi.", "Path copied."), lang);
+        }
+    });
+
+    root
+}
+
 fn load_css() {
     let provider = CssProvider::new();
     let css = r#"
@@ -1911,6 +2220,7 @@ fn populate_window(win: &ApplicationWindow, cfg: AppConfig) {
 
     stack.add_titled(&build_overview_tab(&cfg), "overview", lang.tr("Bosh sahifa", "Overview"));
     stack.add_titled(&build_organizer_tab(win, &cfg), "organizer", lang.tr("Fayllar", "Files"));
+    stack.add_titled(&build_global_search_tab(win, &cfg), "search", lang.tr("Qidiruv", "Search"));
     stack.add_titled(&build_secrets_tab(&cfg), "secrets", lang.tr("Maxfiy sozlamalar", "Secrets"));
     stack.add_titled(&build_report_tab(&cfg), "report", lang.tr("Sozlamalar", "About"));
 
