@@ -1,0 +1,15 @@
+/target/
+/dist/
+/.deb_stage/
+.env
+.env.*
+!.env.example
+index.json
+audit.log
+*.gpg
+*.asc
+*.key
+*.pem
+__pycache__/
+*.pyc
+*.log

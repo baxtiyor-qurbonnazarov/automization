@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="$HOME/.config/system-manager/config.toml"
+PROJECTS_DIR="$HOME/Projects"
+
+if [ -f "$CONFIG_FILE" ]; then
+  cfg_dir="$(grep -E '^[[:space:]]*projects_dir[[:space:]]*=' "$CONFIG_FILE" | head -n1 | sed -E 's/^[^=]+=[[:space:]]*["'\'']?([^"'\'']+)["'\'']?[[:space:]]*$/\1/')"
+  if [ -n "${cfg_dir:-}" ]; then
+    PROJECTS_DIR="${cfg_dir/#\~/$HOME}"
+  fi
+fi
+
+mkdir -p "$PROJECTS_DIR"
+
+if [ $# -lt 1 ]; then
+  echo "Usage / Foydalanish: gclone <github-url | user/repo> [folder-name]"
+  exit 1
+fi
+
+url="$1"
+if [[ "$url" != *"://"* && "$url" != git@* && "$url" == */* ]]; then
+  url="https://github.com/${url}.git"
+fi
+
+if [ $# -ge 2 ]; then
+  dest="$PROJECTS_DIR/$2"
+else
+  repo_name="$(basename "${url%/}" .git)"
+  dest="$PROJECTS_DIR/$repo_name"
+fi
+
+if [ -e "$dest" ]; then
+  echo "Already exists / Bu papka allaqachon bor: $dest"
+  exit 1
+fi
+
+echo "Cloning -> $dest"
+command git clone "$url" "$dest"
+echo "Done / Tayyor: $dest"
