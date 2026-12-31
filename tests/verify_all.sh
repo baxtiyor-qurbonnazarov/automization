@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJ="/media/baxtiyor/workspace/projects/system-manager"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJ="$(cd "$SCRIPT_DIR/.." && pwd)"
+AUTO_ORG="$PROJ/scripts/auto_organize.py"
+SECRETS_BIN="$PROJ/scripts/secrets"
+GCLONE_BIN="$PROJ/scripts/gclone"
 TMP_ROOT="$(mktemp -d /tmp/sm_e2e_XXXXXX)"
 PASS=0
 FAIL=0
@@ -44,7 +48,7 @@ ln -s /dev/null "$FAKE_DL/symlink.pdf"
 # Stale 10-day-old partial file -> must move to _Quarantine (NOT deleted!)
 touch -d "10 days ago" "$FAKE_DL/old_paused.part"
 
-HOME="$FAKE_HOME" XDG_RUNTIME_DIR="$TMP_ROOT" python3 "$HOME/.local/bin/auto_organize.py" --cleanup
+HOME="$FAKE_HOME" XDG_RUNTIME_DIR="$TMP_ROOT" python3 "$AUTO_ORG" --cleanup
 
 [ -f "$FAKE_DL/Documents/doc.pdf" ] && ok "pdf -> Documents" || bad "pdf -> Documents"
 [ -f "$FAKE_DL/Images/img.png" ] && ok "png -> Images" || bad "png -> Images"
@@ -66,7 +70,7 @@ HOME="$FAKE_HOME" XDG_RUNTIME_DIR="$TMP_ROOT" python3 "$HOME/.local/bin/auto_org
 # Compound extension collision test
 echo "NEW" > "$FAKE_DL/backup.tar.gz"
 touch -d "20 seconds ago" "$FAKE_DL/backup.tar.gz"
-HOME="$FAKE_HOME" XDG_RUNTIME_DIR="$TMP_ROOT" python3 "$HOME/.local/bin/auto_organize.py"
+HOME="$FAKE_HOME" XDG_RUNTIME_DIR="$TMP_ROOT" python3 "$AUTO_ORG"
 [ -f "$FAKE_DL/Archives/backup.tar.gz" ] && [ -f "$FAKE_DL/Archives/backup_1.tar.gz" ] \
   && ok "compound collision -> backup_1.tar.gz (no overwrite)" || bad "compound collision"
 
@@ -76,7 +80,7 @@ printf "DATABASE_URL=SUPER_SECRET_VALUE_XYZ\nAPI_KEY=TOP_SECRET_123\n" > "$FAKE_
 printf "DATABASE_URL=EXAMPLE_ONLY\n" > "$FAKE_HOME/Projects/alpha/.env.example"
 printf "REDIS_URL=ANOTHER_SECRET_999\n" > "$FAKE_HOME/Projects/beta/.env.local"
 
-HOME="$FAKE_HOME" python3 "$HOME/.local/bin/secrets" scan --index-only >/dev/null
+HOME="$FAKE_HOME" python3 "$SECRETS_BIN" scan --index-only >/dev/null
 IDX="$FAKE_HOME/Secrets/metadata/index.json"
 [ -f "$IDX" ] && ok "index.json created" || bad "index.json created"
 [ "$(stat -c '%a' "$IDX")" = "600" ] && ok "index.json mode is 600" || bad "index.json mode is 600"
@@ -84,21 +88,21 @@ IDX="$FAKE_HOME/Secrets/metadata/index.json"
   && ok "zero secret values in index.json" || bad "secret value leaked into index.json"
 ! grep -q ".env.example" "$IDX" && ok ".env.example excluded" || bad ".env.example excluded"
 
-SEARCH_OUT="$(HOME="$FAKE_HOME" python3 "$HOME/.local/bin/secrets" search DATABASE_URL)"
+SEARCH_OUT="$(HOME="$FAKE_HOME" python3 "$SECRETS_BIN" search DATABASE_URL)"
 echo "$SEARCH_OUT" | grep -q "alpha/.env" && ! echo "$SEARCH_OUT" | grep -q "SUPER_SECRET_VALUE_XYZ" \
   && ok "search finds key name without value" || bad "search output check"
 
 # Source missing flag test
 rm -f "$FAKE_HOME/Projects/beta/.env.local"
-HOME="$FAKE_HOME" python3 "$HOME/.local/bin/secrets" scan --index-only >/dev/null
+HOME="$FAKE_HOME" python3 "$SECRETS_BIN" scan --index-only >/dev/null
 grep -q '"source_missing": true' "$IDX" && ok "deleted .env flagged source_missing" || bad "source_missing flag"
 
 # Vault filename hash collision test
 HASH_CHECK="$(python3 -c '
 import importlib.util
-spec = importlib.util.spec_from_file_location("secrets_mod", "'"$HOME"'/.local/bin/secrets")
+spec = importlib.util.spec_from_file_location("secrets_mod", "'"$SECRETS_BIN"'")
 import importlib.machinery
-loader = importlib.machinery.SourceFileLoader("secrets_mod", "'"$HOME"'/.local/bin/secrets")
+loader = importlib.machinery.SourceFileLoader("secrets_mod", "'"$SECRETS_BIN"'")
 spec = importlib.util.spec_from_loader(loader.name, loader)
 m = importlib.util.module_from_spec(spec)
 loader.exec_module(m)
@@ -108,7 +112,7 @@ print("OK")
 [ "$HASH_CHECK" = "OK" ] && ok "vault filename collision-proof (hash)" || bad "vault filename collision-proof"
 
 echo "=== 3. GCLONE CHECK ==="
-bash -n "$HOME/.local/bin/gclone" && ok "gclone bash syntax" || bad "gclone bash syntax"
+bash -n "$GCLONE_BIN" && ok "gclone bash syntax" || bad "gclone bash syntax"
 
 echo "=== 4. RUST UNIT TESTS + RELEASE BUILD + .DEB ==="
 cd "$PROJ"
@@ -120,7 +124,7 @@ chmod +x "$HOME/.local/bin/system-manager.new"
 mv -f "$HOME/.local/bin/system-manager.new" "$HOME/.local/bin/system-manager"
 
 PKG="$PROJ/.deb_stage/system-manager_1.0.0_amd64"
-mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/lib/systemd/user"
+mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/lib/systemd/user" "$PROJ/dist"
 cat > "$PKG/DEBIAN/control" <<'EOF'
 Package: system-manager
 Version: 1.0.0
@@ -135,9 +139,9 @@ Description: Lightweight native Rust+GTK3 Linux system manager
  Universal ~/.config/system-manager/config.toml with UZ/EN language toggle.
 EOF
 install -m755 target/release/system-manager "$PKG/usr/bin/system-manager"
-install -m755 "$HOME/.local/bin/auto_organize.py" "$PKG/usr/bin/auto_organize.py"
-install -m755 "$HOME/.local/bin/secrets" "$PKG/usr/bin/secrets"
-install -m755 "$HOME/.local/bin/gclone" "$PKG/usr/bin/gclone"
+install -m755 "$AUTO_ORG" "$PKG/usr/bin/auto_organize.py"
+install -m755 "$SECRETS_BIN" "$PKG/usr/bin/secrets"
+install -m755 "$GCLONE_BIN" "$PKG/usr/bin/gclone"
 cat > "$PKG/usr/share/applications/system-manager.desktop" <<'EOF'
 [Desktop Entry]
 Name=System Manager

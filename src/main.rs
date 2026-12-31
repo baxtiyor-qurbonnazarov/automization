@@ -139,19 +139,30 @@ fn load_config() -> AppConfig {
     cfg
 }
 
+fn collapse_tilde(path: &Path, home: &Path) -> String {
+    if path == home {
+        "~".to_string()
+    } else if let Ok(rest) = path.strip_prefix(home) {
+        format!("~/{}", rest.display())
+    } else {
+        path.display().to_string()
+    }
+}
+
 fn save_config(cfg: &AppConfig) {
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let home = home_dir();
     let content = format!(
         "# System Manager configuration\nlanguage = \"{}\"\ndownloads_dir = \"{}\"\nworkspace_dir = \"{}\"\nprojects_dir = \"{}\"\nbackups_dir = \"{}\"\nsecrets_dir = \"{}\"\n",
         cfg.language.code(),
-        cfg.downloads_dir.display(),
-        cfg.workspace_dir.display(),
-        cfg.projects_dir.display(),
-        cfg.backups_dir.display(),
-        cfg.secrets_dir.display(),
+        collapse_tilde(&cfg.downloads_dir, &home),
+        collapse_tilde(&cfg.workspace_dir, &home),
+        collapse_tilde(&cfg.projects_dir, &home),
+        collapse_tilde(&cfg.backups_dir, &home),
+        collapse_tilde(&cfg.secrets_dir, &home),
     );
     let _ = fs::write(path, content);
 }
